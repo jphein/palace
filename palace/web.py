@@ -35,7 +35,7 @@ from .memory import DaemonMemory, MemoryBackend, open_memory
 STATIC = Path(__file__).resolve().parent / "static"
 MAX_QUESTION = 500
 MAX_BODY = 8 * 1024
-REPO = "https://github.com/jphein/palace-nemotron"  # GitHub redirects after a transfer to techempower-org
+REPO = "https://github.com/jphein/palace"  # the AGPL source offer; GitHub redirects after a transfer to techempower-org
 STARTED = time.time()
 
 
@@ -45,7 +45,10 @@ def turn_to_dict(turn: Turn, cfg: Config, live: bool) -> dict:
     return {
         "question": turn.question,
         "mode": "live" if live else "preview",
-        "route": {"tier": turn.route.tier, "reason": turn.route.reason, "model": cfg.models[turn.route.tier]},
+        "route": {"tier": turn.route.tier, "reason": turn.route.reason, "model": cfg.active_models[turn.route.tier]},
+        "provider": turn.provider or cfg.provider,
+        "receipt_id": turn.receipt_id,
+        "hmem": {**(turn.hmem or {}), "superseded": turn.superseded},
         "answer": turn.answer,
         "model": turn.model,
         "usage": turn.usage,
@@ -53,11 +56,18 @@ def turn_to_dict(turn: Turn, cfg: Config, live: bool) -> dict:
         "memories": [{"id": m.id, "date": m.date, "wing": m.wing, "room": m.room, "text": m.text, "score": m.score}
                      for m in turn.memories],
         "egress": {
-            "destination": urlparse(cfg.base_url).hostname,
+            "destination": cfg.model_host,
             "sent": live,
             "snippets": [{**e, "date": by_id[e["id"]].date} for e in turn.egress],
+            "records": turn.record_egress,
             "total_chars": sum(len(msg["content"]) for msg in turn.prompt),
             "messages": turn.prompt,
+        },
+        "zetaris": {
+            "status": turn.org_status,
+            "records": [{"id": rs.id, "template": st.template, "params": st.params, "why": st.why, "sql": rs.sql,
+                         "columns": rs.columns, "rows": rs.rows, "row_count": rs.row_count, "latency_ms": rs.latency_ms}
+                        for st, rs in zip(turn.plan, turn.records)],
         },
     }
 
@@ -75,7 +85,7 @@ def version_doc() -> dict:
     try:
         from realm_sigil import version_dict  # optional; LGPL-3.0, github.com/jphein/sigil.realm.watch
     except ImportError:
-        return {"name": "palace-nemotron", "version": __version__, "hash": h}
+        return {"name": "palace-nemotron", "version": __version__, "hash": h, "repo": REPO}
     return version_dict("palace-nemotron", "Private personal AI on Nemotron via Nebius Token Factory", "fantasy", REPO,
                         hash=h, branch=_git("rev-parse", "--abbrev-ref", "HEAD") or "unknown",
                         dirty=bool(_git("status", "--porcelain")), started=time.strftime(
@@ -103,14 +113,17 @@ class HourlyCap:
 
 
 def make_handler(cfg: Config, memory: MemoryBackend, chat: Callable | None,
-                 cap: HourlyCap | None = None) -> type[BaseHTTPRequestHandler]:
+                 cap: HourlyCap | None = None, org=None) -> type[BaseHTTPRequestHandler]:
     live = chat is not None
     cap = cap or HourlyCap(0)
     status = {
         "mode": "live" if live else "preview",
         "memory": "palace-daemon" if isinstance(memory, DaemonMemory) else "synthetic demo palace (offline)",
-        "models": cfg.models,
-        "model_host": urlparse(cfg.base_url).hostname,
+        "models": cfg.active_models,
+        "provider": cfg.provider,
+        "model_host": cfg.model_host,
+        "zetaris": "connected" if org is not None and not hasattr(org, "err") else
+                   ("offline" if org is not None else "not configured"),
         "version": __version__,
     }
 
@@ -169,7 +182,7 @@ def make_handler(cfg: Config, memory: MemoryBackend, chat: Callable | None,
                                   {"error": "This demo's hourly limit on model calls is used up; please try again later.",
                                    "limit": True})
             try:
-                turn = run_turn(q, memory, use_chat, prices=cfg.prices)
+                turn = run_turn(q, memory, use_chat, prices=cfg.prices, org=org)
             except Exception as e:  # model/network failure: report, don't crash the server
                 return self._json(HTTPStatus.BAD_GATEWAY, {"error": f"{type(e).__name__}: {e}"})
             return self._json(200, turn_to_dict(turn, cfg, live=use_chat is not None))
@@ -178,6 +191,9 @@ def make_handler(cfg: Config, memory: MemoryBackend, chat: Callable | None,
 
 
 def build_chat(cfg: Config) -> Callable | None:
+    if cfg.provider == "meterless":
+        from .providers.meterless import Nightshift
+        return Nightshift(cfg).chat if cfg.meterless_key else None
     if not cfg.api_key:
         return None
     from .tokenfactory import TokenFactory
@@ -186,16 +202,23 @@ def build_chat(cfg: Config) -> Callable | None:
 
 
 def serve(host: str = "127.0.0.1", port: int = 8765, cfg: Config | None = None) -> None:
+    from .adapters.zetaris import Unreachable, ZetarisOffline, open_zetaris
     cfg = cfg or Config.from_env()
     memory = open_memory(cfg)
     chat = build_chat(cfg)
     try:
+        org = open_zetaris()
+    except ZetarisOffline as e:
+        org = Unreachable(e)
+    try:
         limit = int(os.environ.get("PALACE_MAX_ASKS_PER_HOUR") or 0)
     except ValueError:
         limit = 0
-    httpd = ThreadingHTTPServer((host, port), make_handler(cfg, memory, chat, HourlyCap(limit)))
-    mode = "LIVE (Token Factory)" if chat else "PREVIEW (no NEBIUS_API_KEY: nothing is sent)"
-    print(f"palace: http://{host}:{port}/  mode={mode}  cap={limit or 'none'}/hour", file=sys.stderr)
+    httpd = ThreadingHTTPServer((host, port), make_handler(cfg, memory, chat, HourlyCap(limit), org))
+    via = "Meterless Nightshift" if cfg.provider == "meterless" else "Token Factory"
+    mode = f"LIVE ({via})" if chat else f"PREVIEW (no {via} key: nothing is sent)"
+    print(f"palace: http://{host}:{port}/  mode={mode}  cap={limit or 'none'}/hour  "
+          f"zetaris={'on' if org is not None else 'off'}", file=sys.stderr)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
