@@ -88,12 +88,15 @@ def lan_reason(host: str, resolve=None) -> str | None:
 
 
 # Base URL verified 2026-10-19 (GET /v1/models answers 401 "token is not present" without a key).
-# Model ids verified in the live catalog 2026-10-19 (`palace models`: all three ok). Prices are from
+# Model ids: Token Factory's "Model Deprecations: November 2026" removes the Serverless ids
+# nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B and nvidia/nemotron-3-super-120b-a12b on 2026-11-09 with no
+# automatic rerouting (docs.tokenfactory.nebius.com/model-deprecations-november-2026); nano and super
+# moved to Nebius's suggested replacements on 2026-10-30, ultra is not on the list. Prices are from
 # third-party listings of the Nebius catalog; confirm in the Token Factory console.
 DEFAULT_BASE_URL = "https://api.tokenfactory.nebius.com/v1/"
 DEFAULT_MODELS = {
-    "nano": "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B",  # fast, everyday calls
-    "super": "nvidia/nemotron-3-super-120b-a12b",     # default
+    "nano": "nvidia/Nemotron-3_5-Lightning",          # fast, everyday calls (was Nemotron 3 Nano 30B)
+    "super": "nvidia/Nemotron-3.5-Super-VL",          # default (was Nemotron 3 Super 120B)
     "ultra": "nvidia/Nemotron-3-Ultra-550b-a55b",     # serious reasoning, used sparingly
 }
 # Meterless Nightshift: one explicit NVIDIA Nemotron id per tier (measured through our Nightshift 2026-10-26).
